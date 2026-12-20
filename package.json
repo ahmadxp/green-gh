@@ -1,0 +1,13 @@
+{
+  "description": "Scheduled coding-practice commits to GitHub, with a Wdsr ui dashboard. No dependencies.",
+  "engines": {
+    "node": ">=18"
+  },
+  "main": "server.js",
+  "name": "github-auto-commit",
+  "private": true,
+  "scripts": {
+    "start": "node server.js"
+  },
+  "version": "2.2.0"
+}
