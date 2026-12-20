@@ -566,30 +566,57 @@ const NOTES = [
 /* and an existing populated folder always wins over an empty one,     */
 /* so a redeploy does not look like a reset.                           */
 /* ------------------------------------------------------------------ */
-function pickDataDir() {
+function dataDirCandidates() {
   const candidates = [];
   if (process.env.DATA_DIR) candidates.push(process.env.DATA_DIR);
   candidates.push(path.join(os.homedir(), '.github-auto-commit'));
-  candidates.push(path.join(process.cwd(), 'data'));
+  // Release-based hosts run the app from <site>/releases/<timestamp>,
+  // which is read-only. The site root two levels up usually has a
+  // writable shared area that survives redeploys.
+  const cwd = process.cwd();
+  const parts = cwd.split(path.sep);
+  const relIdx = parts.lastIndexOf('releases');
+  if (relIdx > 0) {
+    const siteRoot = parts.slice(0, relIdx).join(path.sep) || path.sep;
+    candidates.push(path.join(siteRoot, 'shared', 'github-auto-commit'));
+    candidates.push(path.join(siteRoot, 'data', 'github-auto-commit'));
+    candidates.push(path.join(siteRoot, '.github-auto-commit'));
+  }
+  candidates.push(path.join(cwd, 'data'));
+  candidates.push(path.join(os.tmpdir(), 'github-auto-commit'));
+  // Never probe pseudo-filesystems: recursive mkdir can hang there.
+  return [...new Set(candidates)].filter(
+    (d) => !/^\/(proc|sys|dev)(\/|$)/.test(d)
+  );
+}
+
+function isWritableDir(dir) {
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+    const probe = path.join(dir, '.write-probe');
+    fs.writeFileSync(probe, 'ok');
+    fs.unlinkSync(probe);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function pickDataDir() {
+  const candidates = dataDirCandidates();
   for (const dir of candidates) {
     try {
-      if (fs.existsSync(path.join(dir, 'config.json'))) return dir;
+      if (fs.existsSync(path.join(dir, 'config.json')) && isWritableDir(dir)) return dir;
     } catch (_) { /* keep looking */ }
   }
   for (const dir of candidates) {
-    try {
-      fs.mkdirSync(dir, { recursive: true });
-      const probe = path.join(dir, '.write-probe');
-      fs.writeFileSync(probe, 'ok');
-      fs.unlinkSync(probe);
-      return dir;
-    } catch (_) { /* try next candidate */ }
+    if (isWritableDir(dir)) return dir;
   }
-  return process.cwd();
+  return os.tmpdir();
 }
 
-const DATA_DIR = pickDataDir();
-const CONFIG_PATH = path.join(DATA_DIR, 'config.json');
+let DATA_DIR = pickDataDir();
+let CONFIG_PATH = path.join(DATA_DIR, 'config.json');
 
 const DEFAULT_CONFIG = {
   admin: null,
@@ -642,10 +669,25 @@ function loadConfig() {
 let config = loadConfig();
 
 function saveConfig() {
-  const tmp = CONFIG_PATH + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(config, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, CONFIG_PATH);
-  try { fs.chmodSync(CONFIG_PATH, 0o600); } catch (_) {}
+  const body = JSON.stringify(config, null, 2);
+  const dirs = [DATA_DIR, ...dataDirCandidates().filter((d) => d !== DATA_DIR)];
+  let lastError = null;
+  for (const dir of dirs) {
+    try {
+      if (!isWritableDir(dir)) continue;
+      const target = path.join(dir, 'config.json');
+      const tmp = target + '.tmp';
+      fs.writeFileSync(tmp, body, { mode: 0o600 });
+      fs.renameSync(tmp, target);
+      try { fs.chmodSync(target, 0o600); } catch (_) {}
+      DATA_DIR = dir;
+      CONFIG_PATH = target;
+      return;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError || new Error('No writable data directory found');
 }
 
 function addLog(type, message) {
